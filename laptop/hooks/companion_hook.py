@@ -87,7 +87,7 @@ def read_last_assistant_message(transcript_path: str) -> str:
         content = msg.get("content", "")
         text = _extract_text(content)
         if text:
-            return text[-3000:]
+            return text[-10000:]
 
     return ""
 
@@ -188,10 +188,10 @@ def handle_permission_request(hook: dict) -> None:
     payload = build_payload(hook, "permission_request", last_msg)
     tool_name = hook.get("tool_name", "")
     payload["tool_name"] = tool_name
-    max_len = 3000 if tool_name == "AskUserQuestion" else 500
+    max_len = 3000
     payload["tool_input"] = _truncate(hook.get("tool_input", {}), max_len)
     payload["request"] = "poll_command"
-    payload["command_filter"] = ["phone_approve", "phone_deny"]
+    payload["command_filter"] = ["phone_approve", "phone_approve_all", "phone_deny"]
 
     resp = send_recv(payload)
     cmd = resp.get("command") if resp else None
@@ -203,7 +203,7 @@ def handle_permission_request(hook: dict) -> None:
     iterations = PERM_POLL_SECONDS // PERM_POLL_INTERVAL
     for _ in range(iterations):
         time.sleep(PERM_POLL_INTERVAL)
-        cmd = poll_command(sid, ["phone_approve", "phone_deny"])
+        cmd = poll_command(sid, ["phone_approve", "phone_approve_all", "phone_deny"])
         if cmd:
             _output_permission_decision(cmd)
             return
@@ -213,7 +213,7 @@ def handle_permission_request(hook: dict) -> None:
 
 def _output_permission_decision(cmd: dict) -> None:
     source = cmd.get("source", "")
-    behavior = "allow" if source == "phone_approve" else "deny"
+    behavior = "allow" if source in ("phone_approve", "phone_approve_all") else "deny"
     _debug(f"permission decision: {behavior}")
     result = {
         "hookSpecificOutput": {
@@ -281,16 +281,38 @@ def _summarize_tool_result(tool_name: str, tool_response) -> str:
     return ""
 
 
+def _format_edit_diff(tool_input) -> str:
+    if not isinstance(tool_input, dict):
+        return ""
+    fp = tool_input.get("file_path", "")
+    old = tool_input.get("old_string", "")
+    new = tool_input.get("new_string", "")
+    if not fp or (not old and not new):
+        return ""
+    out = fp
+    if old:
+        out += "\n\n" + "\n".join("- " + l for l in old.splitlines())
+    if new:
+        out += "\n\n" + "\n".join("+ " + l for l in new.splitlines())
+    return out[:5000]
+
+
 def handle_tool_start(hook: dict) -> None:
-    send_recv({
+    tool_name = hook.get("tool_name", "")
+    tool_input = hook.get("tool_input", {})
+    payload = {
         "event_type": "tool_start",
         "session_id": hook.get("session_id", ""),
         "cwd": hook.get("cwd", ""),
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "tool_name": hook.get("tool_name", ""),
-        "tool_input_summary": _summarize_tool_input(
-            hook.get("tool_name", ""), hook.get("tool_input", {})),
-    })
+        "tool_name": tool_name,
+        "tool_input_summary": _summarize_tool_input(tool_name, tool_input),
+    }
+    if tool_name == "Edit":
+        detail = _format_edit_diff(tool_input)
+        if detail:
+            payload["tool_input_detail"] = detail
+    send_recv(payload)
 
 
 def handle_tool_end(hook: dict) -> None:

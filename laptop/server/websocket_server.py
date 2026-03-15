@@ -38,6 +38,8 @@ logging.basicConfig(
     format="%(asctime)s  %(levelname)-5s  %(message)s",
     datefmt="%H:%M:%S",
 )
+# Suppress noisy Windows proactor errors on connection reset
+logging.getLogger("asyncio").setLevel(logging.CRITICAL)
 log = logging.getLogger("pingclaude")
 
 
@@ -311,6 +313,14 @@ async def handle_phone_message(data: dict, ws: ServerConnection) -> None:
         pending_commands.append(cmd)
         await ws.send(json.dumps({"type": "command_ack", "text": "approve", "status": "queued"}))
         log.info(f"  <- APPROVE from {_peer_ip(ws)}  session={sid[:12] or 'any'}")
+        return
+
+    if msg_type == "approve_all":
+        cmd = {"text": "y", "source": "phone_approve_all",
+               "session_id": sid, "timestamp": _now()}
+        pending_commands.append(cmd)
+        await ws.send(json.dumps({"type": "command_ack", "text": "approve_all", "status": "queued"}))
+        log.info(f"  <- APPROVE ALL from {_peer_ip(ws)}  session={sid[:12] or 'any'}")
         return
 
     if msg_type == "deny":

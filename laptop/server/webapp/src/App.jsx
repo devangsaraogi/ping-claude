@@ -24,16 +24,26 @@ export default function App() {
   const [recording, setRecording] = useState(false);
   const [pastedImage, setPastedImage] = useState(null);
 
+  const [showScrollBtn, setShowScrollBtn] = useState(false);
+  const [autoApprove, setAutoApprove] = useState(() => localStorage.getItem('pc-auto-approve') === 'true');
+
   const wsRef = useRef(null);
   const feedRef = useRef(null);
   const reconnRef = useRef({ timer: null, delay: 1000 });
   const mediaRef = useRef(null);
   const fileRef = useRef(null);
+  const autoApproveRef = useRef(autoApprove);
+  autoApproveRef.current = autoApprove;
+  const handleWsMessageRef = useRef(null);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('pc-theme', theme);
   }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem('pc-auto-approve', autoApprove ? 'true' : 'false');
+  }, [autoApprove]);
 
   useEffect(() => {
     try { localStorage.setItem('pc-msgs', JSON.stringify(messages)); } catch {}
@@ -131,14 +141,26 @@ export default function App() {
         if (data.events) data.events.forEach(addEventMessages);
         break;
       case 'task_completed':
-      case 'permission_request':
       case 'input_needed':
         addEventMessages(data);
         if (data.active_sessions) setSessions(data.active_sessions.sessions || []);
         notifyBrowser(type, data);
         break;
+      case 'permission_request': {
+        const sid = data.session_id || '';
+        if (autoApproveRef.current) {
+          wsSend({ type: 'approve', session_id: sid });
+          addMsg({ kind: 'divider', label: 'Permission Request (auto-approved)', color: 'green', time: formatTime(data.timestamp), sid });
+          addMsg({ kind: 'claude', text: `Auto-approved: ${data.tool_name || 'tool'}`, project: data.project || '', sid });
+        } else {
+          addEventMessages(data);
+          notifyBrowser(type, data);
+        }
+        if (data.active_sessions) setSessions(data.active_sessions.sessions || []);
+        break;
+      }
       case 'tool_start':
-        addMsg({ kind: 'tool', toolName: data.tool_name || 'tool', summary: summarize(data.tool_input_summary), done: false, sid: data.session_id || '' });
+        addMsg({ kind: 'tool', toolName: data.tool_name || 'tool', summary: summarize(data.tool_input_summary), done: false, sid: data.session_id || '', detail: data.tool_input_detail || '' });
         break;
       case 'tool_end':
         setMessages(prev => {
@@ -158,6 +180,8 @@ export default function App() {
     }
   }
 
+  handleWsMessageRef.current = handleWsMessage;
+
   function connectWs() {
     if (wsRef.current?.readyState === WebSocket.OPEN || wsRef.current?.readyState === WebSocket.CONNECTING) return;
     const url = `ws://${location.hostname || 'localhost'}:${WS_PORT}`;
@@ -172,7 +196,7 @@ export default function App() {
     };
     socket.onclose = () => { setConnected(false); scheduleReconnect(); };
     socket.onerror = () => {};
-    socket.onmessage = (evt) => { try { handleWsMessage(JSON.parse(evt.data)); } catch {} };
+    socket.onmessage = (evt) => { try { handleWsMessageRef.current(JSON.parse(evt.data)); } catch {} };
   }
 
   function scheduleReconnect() {
@@ -287,8 +311,26 @@ export default function App() {
 
   useEffect(() => {
     const el = feedRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 150;
+    if (nearBottom) el.scrollTop = el.scrollHeight;
   }, [messages, target]);
+
+  useEffect(() => {
+    const el = feedRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      const far = el.scrollHeight - el.scrollTop - el.clientHeight > 300;
+      setShowScrollBtn(far);
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, []);
+
+  function scrollToBottom() {
+    const el = feedRef.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }
 
   useEffect(() => {
     if ('Notification' in window && Notification.permission === 'default') {
@@ -351,6 +393,12 @@ export default function App() {
         })()}
       </div>
 
+      {showScrollBtn && (
+        <button className="scroll-bottom-btn" onClick={scrollToBottom}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M8 3v10M4 9l4 4 4-4"/></svg>
+        </button>
+      )}
+
       {queue.length > 0 && (
         <div className="queue-bar">
           <span className="queue-label">Queued ({queue.length})</span>
@@ -398,6 +446,7 @@ export default function App() {
             <div className="menu-handle" />
 <button className="menu-item" onClick={() => { wsSend({ type: 'status_query' }); setMenuOpen(false); toast('Refreshed'); }}>Refresh Status</button>
             <button className="menu-item" onClick={() => { wsSend({ type: 'clear_dead' }); setMenuOpen(false); toast('Clearing...'); }}>Clear Dead Sessions</button>
+            <button className="menu-item" onClick={() => { const next = !autoApprove; autoApproveRef.current = next; setAutoApprove(next); setMenuOpen(false); toast(next ? 'Auto-approve ON' : 'Auto-approve OFF'); }}>{autoApprove ? 'Auto-Approve: ON' : 'Auto-Approve: OFF'}</button>
             <button className="menu-item danger" onClick={() => { if (confirm('End ALL sessions?')) { wsSend({ type: 'end_all' }); setMenuOpen(false); toast('Ending all...'); } }}>End All Sessions</button>
           </div>
         </div>
@@ -431,14 +480,7 @@ function MsgItem({ msg, wsSend, setTarget }) {
       return <QuestionCard msg={msg} wsSend={wsSend} />;
 
     case 'tool':
-      return (
-        <div className={`tool-chip${msg.done ? ' done' : ' running'}`}>
-          <span className="tool-icon">{msg.done ? <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 8l4 4 6-7"/></svg> : <span className="spinner" />}</span>
-          <span className="tool-name">{msg.toolName}</span>
-          <span className="tool-summary">{msg.summary}</span>
-          <span className="tool-chevron">›</span>
-        </div>
-      );
+      return <ToolChip msg={msg} />;
 
     case 'user':
       return (
@@ -453,6 +495,29 @@ function MsgItem({ msg, wsSend, setTarget }) {
     default:
       return null;
   }
+}
+
+function ToolChip({ msg }) {
+  const [expanded, setExpanded] = useState(false);
+  const hasDetail = !!msg.detail;
+  return (
+    <div>
+      <div className={`tool-chip${msg.done ? ' done' : ' running'}${hasDetail ? ' expandable' : ''}`} onClick={hasDetail ? () => setExpanded(!expanded) : undefined}>
+        <span className="tool-icon">{msg.done ? <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2"><path d="M3 8l4 4 6-7"/></svg> : <span className="spinner" />}</span>
+        <span className="tool-name">{msg.toolName}</span>
+        <span className="tool-summary">{msg.summary}</span>
+        {hasDetail && <span className="tool-chevron" style={{ transform: expanded ? 'rotate(90deg)' : 'none', transition: 'transform 0.2s' }}>›</span>}
+      </div>
+      {expanded && msg.detail && (
+        <div className="tool-detail">
+          <pre>{msg.detail.split('\n').map((line, i) => {
+            const cls = line.startsWith('+ ') ? 'diff-add' : line.startsWith('- ') ? 'diff-del' : '';
+            return <div key={i} className={cls}>{line}</div>;
+          })}</pre>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function PermissionCard({ msg, wsSend }) {
@@ -636,6 +701,60 @@ function renderInline(text) {
       continue;
     }
 
+    // Horizontal rule
+    if (/^(\s*[-*_]\s*){3,}$/.test(line)) {
+      elements.push(<hr key={i} className="md-hr" />);
+      i++;
+      continue;
+    }
+
+    // Table (| col | col |)
+    if (/^\|.+\|/.test(line)) {
+      const tableRows = [];
+      while (i < lines.length && /^\|.+\|/.test(lines[i])) {
+        tableRows.push(lines[i]);
+        i++;
+      }
+      if (tableRows.length >= 2) {
+        const parseRow = row => row.split('|').slice(1, -1).map(c => c.trim());
+        const isSep = row => /^\|[\s:-]+\|/.test(row) && row.includes('-');
+        const headerCells = parseRow(tableRows[0]);
+        const hasSep = isSep(tableRows[1]);
+        const bodyStart = hasSep ? 2 : 1;
+        elements.push(
+          <div key={`tbl-${i}`} className="md-table-wrap">
+            <table className="md-table">
+              {hasSep && (
+                <thead><tr>{headerCells.map((c, ci) => <th key={ci}>{inlineTokens(c)}</th>)}</tr></thead>
+              )}
+              <tbody>
+                {(hasSep ? tableRows.slice(bodyStart) : tableRows).map((row, ri) => (
+                  <tr key={ri}>{parseRow(row).map((c, ci) => <td key={ci}>{inlineTokens(c)}</td>)}</tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+        continue;
+      }
+      // Not a real table, fall through
+      i -= tableRows.length;
+    }
+
+    // Blockquote
+    const bqMatch = line.match(/^>\s?(.*)$/);
+    if (bqMatch) {
+      const bqLines = [];
+      while (i < lines.length) {
+        const m = lines[i].match(/^>\s?(.*)$/);
+        if (!m) break;
+        bqLines.push(m[1]);
+        i++;
+      }
+      elements.push(<blockquote key={`bq-${i}`} className="md-blockquote">{bqLines.map((l, li) => <span key={li}>{li > 0 && '\n'}{inlineTokens(l)}</span>)}</blockquote>);
+      continue;
+    }
+
     // Bullet list (- or * at start)
     const bulletMatch = line.match(/^(\s*)[-*]\s+(.+)$/);
     if (bulletMatch) {
@@ -680,7 +799,7 @@ function renderInline(text) {
 }
 
 function inlineTokens(text) {
-  const tokens = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g);
+  const tokens = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g);
   return tokens.map((t, i) => {
     if (t.startsWith('`') && t.endsWith('`')) {
       return <code key={i} className="inline-code">{t.slice(1, -1)}</code>;
@@ -690,6 +809,10 @@ function inlineTokens(text) {
     }
     if (t.startsWith('*') && t.endsWith('*')) {
       return <em key={i}>{t.slice(1, -1)}</em>;
+    }
+    const linkMatch = t.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (linkMatch) {
+      return <a key={i} className="md-link" href={linkMatch[2]} target="_blank" rel="noopener noreferrer">{linkMatch[1]}</a>;
     }
     return t;
   });
@@ -711,8 +834,8 @@ function formatTime(ts) {
 }
 
 function summarizeInput(input) {
-  if (typeof input === 'string') return input.slice(0, 200);
-  try { return JSON.stringify(input).slice(0, 200); } catch { return ''; }
+  if (typeof input === 'string') return input.slice(0, 500);
+  try { return JSON.stringify(input).slice(0, 500); } catch { return ''; }
 }
 
 function formatToolInput(input) {
